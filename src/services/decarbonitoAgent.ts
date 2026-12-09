@@ -3,41 +3,22 @@
  * from src/game/uiActionRegistry.ts, runs the model, and executes any function calls through
  * ActionExecutor-style choreography (travel → confirm → execute → telemetry).
  *
- * Deliberate deviation from the source file, documented in docs/DESIGN_DECISIONS_LOG.md (phase 8
- * entry): calls the Gemini SDK directly from the client, exactly like the pre-existing
- * geminiService.ts does, instead of routing through the new `/api/gemini` proxy (see api/gemini.ts
- * — built, not wired). Migrating every Gemini call site to the server proxy is a dedicated,
- * separately-scoped task; doing it as a side effect of this phase risked breaking the one thing
- * that already works, untestable without a live deploy from this environment.
+ * Model calls go through the server proxy `/api/llm` (api/llm.ts) using OpenAI-style tool calling,
+ * served by the free Groq → Cerebras → Mistral → OpenRouter cascade. The Gemini key that used to
+ * ship in the browser bundle is gone (docs/DESIGN_DECISIONS_LOG.md, "Proxy LLM" entry).
  */
-import { GoogleGenAI, FunctionCallingConfigMode, type Content, type FunctionCall, type Part } from '@google/genai';
 import { z } from 'zod';
 import { GameState } from '../types';
 import { LEVEL_CONFIGS } from '../constants';
-import { GEMINI_MODEL_TEXT, samplingFor } from './geminiConfig';
 import { tFor } from '../i18n';
 import type { Locale } from '../i18n/types';
 import { REGISTRY, type ActionContext } from '../game/uiActionRegistry';
 import type { AgentMode } from '../components/decarbonito/DecarboNitoProvider';
 import { logAgentAction } from './agentTelemetry';
+import { callLlm, type LlmMessage, type LlmTool } from './llmClient';
 
-// Model id is configuration, not a literal (§4.1) — see vite.config.ts's define block and
-// docs/DESIGN_DECISIONS_LOG.md phase 8 entry for why the default stays GEMINI_MODEL_TEXT
-// ('gemini-2.5-flash', already verified working in this app) rather than the source file's
-// speculative 'gemini-3.6-flash', which this environment has no way to confirm is real/GA.
-export const AGENT_MODEL = GEMINI_MODEL_TEXT;
-
-const API_KEY = process.env.API_KEY;
-// Constructed lazily, not at module scope: the installed @google/genai throws immediately in its
-// constructor when apiKey is falsy ("API key must be set when using the Gemini API"), which would
-// crash this module's *import* itself (not just a call) whenever no key is configured — including
-// in tests, which don't go through vite.config.ts's `define` at all. `callModel` is the only
-// caller, gated behind `agentTurn`'s own `if (!API_KEY) throw` check.
-let ai: GoogleGenAI | null = null;
-function getClient(): GoogleGenAI {
-  if (!ai) ai = new GoogleGenAI({ apiKey: API_KEY! });
-  return ai;
-}
+/** A tool call as the agent loop sees it (OpenAI-style call with its JSON arguments parsed). */
+export interface AgentFunctionCall { id?: string; name?: string; args?: Record<string, unknown> }
 
 const LANGUAGE_INSTRUCTION: Record<Locale, string> = {
   es: '\n\nIMPORTANTE: Responde SIEMPRE en español, independientemente del idioma en que te hagan la pregunta.',
@@ -82,33 +63,49 @@ export function buildSystemInstruction(state: GameState, locale: Locale): string
 
 /** Tools exposed for the current level/mode. `observer` gets read/navigate only — zero mutation
  * surface, per §1's "Cero mutación de estado". */
-export function buildTools(ctx: ActionContext, mode: AgentMode) {
-  const declarations = Object.values(REGISTRY)
+export function buildTools(ctx: ActionContext, mode: AgentMode): LlmTool[] {
+  return Object.values(REGISTRY)
     .filter((a) => (a.minLevel ?? 1) <= ctx.state.currentLevel)
     .filter((a) => (mode === 'observer' ? a.kind === 'read' || a.kind === 'navigate' : true))
-    .map((a) => ({
-      name: a.name,
-      description: tFor(ctx.locale, a.descriptionKey as any),
-      parametersJsonSchema: z.toJSONSchema(a.schema, { target: 'openapi-3.0' }),
-    }));
-  return [{ functionDeclarations: declarations }];
+    .map((a) => {
+      const { $schema: _ignored, ...parameters } = z.toJSONSchema(a.schema, { target: 'draft-7' }) as Record<string, unknown>;
+      return {
+        type: 'function' as const,
+        function: { name: a.name, description: tFor(ctx.locale, a.descriptionKey as any), parameters },
+      };
+    });
 }
 
 const MAX_STEPS = 5; // hard cap on the tool-use loop, per player turn
 
 export interface AgentTurnResult {
   text: string;
-  history: Content[];
+  history: LlmMessage[];
 }
 
-async function callModel(contents: Content[], config: Record<string, unknown>) {
-  return getClient().models.generateContent({ model: AGENT_MODEL, contents, config });
+/** Keeps the last turns only (starting at a user message, so no orphan tool results), to stay
+ * under the proxy's input cap on long sessions. */
+const MAX_HISTORY_MESSAGES = 24;
+function trimHistory(history: LlmMessage[]): LlmMessage[] {
+  if (history.length <= MAX_HISTORY_MESSAGES) return history;
+  const tail = history.slice(-MAX_HISTORY_MESSAGES);
+  const firstUser = tail.findIndex((m) => m.role === 'user' && typeof m.content === 'string');
+  return firstUser > 0 ? tail.slice(firstUser) : tail;
+}
+
+function parseArgs(raw: string): Record<string, unknown> {
+  try {
+    const v = JSON.parse(raw || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
 }
 
 /** §4.3 — travel/point → confirm (if needed) → execute → telemetry. Never throws for user error;
  * validation and execution failures come back as a `functionResponse` so the model can self-correct.
  * Exported for direct testing (tests/agent/loop.spec.ts) without needing a real model response. */
-export async function executeCall(call: FunctionCall, ctx: ActionContext, mode: AgentMode) {
+export async function executeCall(call: AgentFunctionCall, ctx: ActionContext, mode: AgentMode) {
   const fail = (key: string, values?: Record<string, string | number>) => {
     const message = tFor(ctx.locale, key as any, values);
     return { ok: false, data: { error: message }, message };
@@ -160,32 +157,32 @@ export async function executeCall(call: FunctionCall, ctx: ActionContext, mode: 
   return result;
 }
 
-export async function agentTurn(userText: string, ctx: ActionContext, mode: AgentMode, chatHistory: Content[]): Promise<AgentTurnResult> {
-  if (!API_KEY) throw new Error('API_KEY is not configured.');
-
+export async function agentTurn(userText: string, ctx: ActionContext, mode: AgentMode, chatHistory: LlmMessage[]): Promise<AgentTurnResult> {
   const tools = buildTools(ctx, mode);
-  const history: Content[] = [...chatHistory, { role: 'user', parts: [{ text: userText }] }];
+  const history: LlmMessage[] = [...trimHistory(chatHistory), { role: 'user', content: userText }];
 
   for (let step = 0; step < MAX_STEPS; step++) {
-    const res = await callModel(history, {
-      systemInstruction: buildSystemInstruction(ctx.state, ctx.locale),
+    const res = await callLlm({
+      messages: [{ role: 'system', content: buildSystemInstruction(ctx.state, ctx.locale) }, ...history],
       tools,
-      toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.AUTO } },
-      ...samplingFor(AGENT_MODEL, { temperature: 0.6, topP: 0.9, topK: 40 }),
+      temperature: 0.6,
     });
 
-    const candidateParts = res.candidates?.[0]?.content?.parts;
-    if (candidateParts) history.push({ role: 'model', parts: candidateParts });
+    const calls = res.toolCalls ?? [];
+    history.push(calls.length === 0
+      ? { role: 'assistant', content: res.text }
+      : {
+          role: 'assistant',
+          content: res.text || null,
+          tool_calls: calls.map((c) => ({ id: c.id, type: 'function' as const, function: { name: c.name, arguments: c.arguments } })),
+        });
 
-    const calls = res.functionCalls ?? [];
     if (calls.length === 0) return { text: res.text ?? '', history };
 
-    const responses: Part[] = [];
     for (const call of calls) {
-      const result = await executeCall(call, ctx, mode);
-      responses.push({ functionResponse: { id: call.id, name: call.name, response: result.data } });
+      const result = await executeCall({ id: call.id, name: call.name, args: parseArgs(call.arguments) }, ctx, mode);
+      history.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.data ?? {}) });
     }
-    history.push({ role: 'user', parts: responses });
   }
   return { text: tFor(ctx.locale, 'agent.errors.tooManySteps'), history };
 }

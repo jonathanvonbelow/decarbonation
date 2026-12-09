@@ -3,19 +3,12 @@ import type { ActionContext, GameHandlers } from '../../src/game/uiActionRegistr
 import { freshState } from '../sim/testHelpers';
 import type { DnApi } from '../../src/components/decarbonito/DecarboNitoProvider';
 
-// decarbonitoAgent.ts reads process.env.API_KEY (and instantiates GoogleGenAI) at module load
-// time, so both the env var and the @google/genai mock must be in place *before* it's imported —
-// hence the dynamic import in beforeAll below instead of a static top-level import.
-const generateContent = vi.hoisted(() => vi.fn());
+// decarbonitoAgent.ts talks to the model only through llmClient.callLlm (POST /api/llm), so the
+// proxy client is mocked; the module is still imported dynamically in beforeAll so the mock is
+// guaranteed to be in place first.
+const callLlm = vi.hoisted(() => vi.fn());
 
-vi.mock('@google/genai', () => ({
-  // Must be a real `function`, not an arrow function — vitest's mock needs something callable
-  // with `new` to stand in for the GoogleGenAI class constructor.
-  GoogleGenAI: vi.fn(function GoogleGenAI() { return { models: { generateContent } }; }),
-  FunctionCallingConfigMode: { AUTO: 'AUTO' },
-}));
-
-process.env.API_KEY = 'test-key-for-vitest';
+vi.mock('../../src/services/llmClient', () => ({ callLlm }));
 
 let agentTurn: typeof import('../../src/services/decarbonitoAgent')['agentTurn'];
 let executeCall: typeof import('../../src/services/decarbonitoAgent')['executeCall'];
@@ -26,10 +19,10 @@ beforeAll(async () => {
   executeCall = mod.executeCall;
 });
 
-// `generateContent` is a module-level mock shared across every test in this file — without
+// `callLlm` is a module-level mock shared across every test in this file — without
 // resetting it, one test's queued mockResolvedValueOnce()s and accumulated `.mock.calls` bleed
 // into the next.
-beforeEach(() => { generateContent.mockReset(); });
+beforeEach(() => { callLlm.mockReset(); });
 
 function fakeDn(overrides: Partial<DnApi> = {}): DnApi {
   return {
@@ -71,40 +64,32 @@ function ctxFor(dn = fakeDn(), handlers = fakeHandlers()): ActionContext {
 describe('agentTurn (mocked model)', () => {
   it('stops after MAX_STEPS and returns a graceful message instead of looping forever', async () => {
     // Every call returns a function call for a harmless read action — the model "never" converges.
-    generateContent.mockResolvedValue({
-      candidates: [{ content: { parts: [{ text: '' }] } }],
-      functionCalls: [{ id: '1', name: 'list_policies', args: {} }],
+    callLlm.mockResolvedValue({
       text: '',
+      toolCalls: [{ id: '1', name: 'list_policies', arguments: '{}' }],
     });
 
     const result = await agentTurn('activá todo lo posible', ctxFor(), 'assist', []);
     expect(result.text.length).toBeGreaterThan(0); // the tooManySteps message, not empty
-    expect(generateContent).toHaveBeenCalledTimes(5); // MAX_STEPS
+    expect(callLlm).toHaveBeenCalledTimes(5); // MAX_STEPS
   });
 
   it('feeds validation errors back as a functionResponse instead of throwing', async () => {
-    generateContent
+    callLlm
       .mockResolvedValueOnce({
-        candidates: [{ content: { parts: [{ text: '' }] } }],
-        functionCalls: [{ id: '1', name: 'activate_policy', args: { policyId: 'not-a-real-policy' } }],
         text: '',
+        toolCalls: [{ id: '1', name: 'activate_policy', arguments: JSON.stringify({ policyId: 'not-a-real-policy' }) }],
       })
-      .mockResolvedValueOnce({
-        candidates: [{ content: { parts: [{ text: 'listo' }] } }],
-        functionCalls: [],
-        text: 'listo',
-      });
+      .mockResolvedValueOnce({ text: 'listo', toolCalls: [] });
 
     const result = await agentTurn('activá una política inventada', ctxFor(), 'assist', []);
     expect(result.text).toBe('listo');
-    // The final history must contain the validation error as a functionResponse part, not a
-    // thrown exception — searched by content rather than by array index, since `history` is a
-    // single mutable array and generateContent.mock.calls[n][0].contents holds a *reference* to
-    // it, not a snapshot (it reflects the array's state after the whole call completes).
-    const responseEntry = result.history.find((h) => h.parts?.some((p: any) => 'functionResponse' in p));
-    expect(responseEntry).toBeDefined();
-    const fr = (responseEntry!.parts!.find((p: any) => 'functionResponse' in p) as any).functionResponse;
-    expect(fr.response.error).toBeTruthy();
+    // The final history must contain the validation error as a tool result message, not a thrown
+    // exception, answering the model's tool call by id.
+    const toolEntry = result.history.find((h) => h.role === 'tool');
+    expect(toolEntry).toBeDefined();
+    expect(toolEntry!.tool_call_id).toBe('1');
+    expect(JSON.parse(toolEntry!.content as string).error).toBeTruthy();
   });
 });
 

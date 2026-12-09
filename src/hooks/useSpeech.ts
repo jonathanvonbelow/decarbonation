@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { Language } from './useLanguage';
-import { synthesizeSpeech } from '../services/geminiService';
+import { synthesizeSpeech, TTS_AVAILABLE } from '../services/geminiService';
 
 const STORAGE_KEY = 'decarbonationVoiceEnabled_v1';
 
@@ -52,7 +52,8 @@ function pcmToWavBlob(pcmBytes: Uint8Array, sampleRateHz: number): Blob {
 // the chatbot — no browser Web Speech API, no separate Google Cloud TTS
 // project/credentials.
 export function useSpeech(apiKeyAvailable: boolean) {
-  const supported = apiKeyAvailable && typeof window !== 'undefined' && typeof Audio !== 'undefined';
+  // TTS_AVAILABLE is false while there is no free TTS provider behind the proxy: the toggle hides.
+  const supported = TTS_AVAILABLE && apiKeyAvailable && typeof window !== 'undefined' && typeof Audio !== 'undefined';
   const [enabled, setEnabled] = useState<boolean>(() => supported && readStoredPreference());
   const [isSpeaking, setIsSpeaking] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);

@@ -1,7 +1,6 @@
-import { GoogleGenAI, GenerateContentResponse, Type } from "@google/genai";
+import { callLlm, isLlmUnavailable, parseJsonObject, AI_UNAVAILABLE_MESSAGE } from './llmClient';
 import { GameState, Policy, PolicyState, LandUse, LandUseType, Pact, HistoricalDataPoint, ClosingSynthesis, Indicators } from '../types';
-import { LEVEL_CONFIGS, GEMINI_MODEL_TEXT, GEMINI_MODEL_TTS, GEMINI_TTS_VOICE_NAME, ALL_POLICIES } from '../constants';
-import { samplingFor } from './geminiConfig';
+import { LEVEL_CONFIGS, ALL_POLICIES } from '../constants';
 import { Language } from '../hooks/useLanguage';
 import { getPolicyName, getIndicatorName } from '../legacyContent/gameData';
 import { policyStatus } from '../sim/v2/policies';
@@ -14,13 +13,8 @@ const LANGUAGE_INSTRUCTION: Record<Language, string> = {
   en: '\n\nIMPORTANT: Always respond in English, regardless of the language in which you are asked the question.',
 };
 
-const API_KEY = process.env.API_KEY;
-
-if (!API_KEY) {
-  console.error("API_KEY environment variable not set. Chatbot functionality will be disabled.");
-}
-
-const ai = new GoogleGenAI({ apiKey: API_KEY! });
+// Every text call goes through the server proxy (api/llm.ts → free Groq/Cerebras/Mistral/OpenRouter
+// cascade). No API key ships to the browser anymore; see docs/DESIGN_DECISIONS_LOG.md.
 
 // DecarboNito's replies are shown as plain text AND read aloud via TTS, so any
 // stray markdown from Gemini (it's instructed not to use it, but models can
@@ -42,51 +36,16 @@ export interface SynthesizedSpeech {
   sampleRateHz: number;
 }
 
-// Gemini TTS returns raw 16-bit PCM; its mimeType looks like
-// "audio/L16;codec=pcm;rate=24000" — parse the rate, falling back to the
-// documented default when absent.
-const DEFAULT_TTS_SAMPLE_RATE_HZ = 24000;
-const parseSampleRateHz = (mimeType: string | undefined): number => {
-  const match = mimeType?.match(/rate=(\d+)/);
-  return match ? parseInt(match[1], 10) : DEFAULT_TTS_SAMPLE_RATE_HZ;
-};
+// DecarboNito's voice used Gemini's native TTS, which has no free OpenAI-compatible equivalent in
+// the provider cascade. Voice stays off until a TTS provider is chosen; useSpeech hides the toggle
+// while this is false, and synthesizeSpeech keeps its signature so re-enabling it is a local change.
+export const TTS_AVAILABLE = false;
 
-// Generates spoken audio for DecarboNito's replies via Gemini's native TTS —
-// reuses the same GEMINI_API_KEY as the chatbot, no separate Google Cloud TTS
-// project/billing/credentials needed. Returns raw PCM as base64; callers wrap
-// it in a playable container (see hooks/useSpeech.ts).
 export const synthesizeSpeech = async (
-  text: string,
-  language: Language,
-  signal?: AbortSignal
-): Promise<SynthesizedSpeech | null> => {
-  if (!API_KEY || !text.trim()) return null;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL_TTS,
-      contents: text,
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_TTS_VOICE_NAME } },
-          languageCode: language === 'es' ? 'es-US' : 'en-US',
-        },
-        abortSignal: signal,
-      },
-    });
-
-    const part = response.candidates?.[0]?.content?.parts?.[0];
-    const base64Pcm = part?.inlineData?.data;
-    if (!base64Pcm) return null;
-
-    return { base64Pcm, sampleRateHz: parseSampleRateHz(part?.inlineData?.mimeType) };
-  } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') return null;
-    console.error("Error in synthesizeSpeech:", error);
-    return null;
-  }
-};
+  _text: string,
+  _language: Language,
+  _signal?: AbortSignal
+): Promise<SynthesizedSpeech | null> => null;
 
 // Helper function to create a concise summary of the game state
 const createGameStateContext = (gameState: GameState, purpose: 'GENERAL_ASSISTANCE' | 'LEVEL_REFLECTION' | 'NEWS_HEADLINES' = 'GENERAL_ASSISTANCE', language: Language = 'es'): string => {
@@ -192,10 +151,6 @@ const createGameStateContext = (gameState: GameState, purpose: 'GENERAL_ASSISTAN
 };
 
 export const askGemini = async (userInput: string, gameState: GameState, purpose: 'GENERAL_ASSISTANCE' | 'LEVEL_REFLECTION' = 'GENERAL_ASSISTANCE', language: Language = 'es'): Promise<string> => {
-  if (!API_KEY) {
-    throw new Error("API_KEY is not configured.");
-  }
-
   const activeLevelConfig = LEVEL_CONFIGS.find(lc => lc.levelNumber === gameState.currentLevel);
   if (!activeLevelConfig) {
     throw new Error(`Configuration for level ${gameState.currentLevel} not found.`);
@@ -207,18 +162,18 @@ export const askGemini = async (userInput: string, gameState: GameState, purpose
   const fullPrompt = `${gameStateContext}\n**${playerLabel}:**\n${userInput}`;
   
   try {
-    const response: GenerateContentResponse = await ai.models.generateContent({
-      model: GEMINI_MODEL_TEXT,
-      contents: fullPrompt,
-      config: {
-          systemInstruction: systemInstruction,
-          ...samplingFor(GEMINI_MODEL_TEXT, { temperature: 0.6, topP: 0.9, topK: 40 }),
-      }
+    const response = await callLlm({
+      messages: [
+        { role: 'system', content: systemInstruction },
+        { role: 'user', content: fullPrompt },
+      ],
+      temperature: 0.6,
     });
 
     return stripMarkdown(response.text);
   } catch (error) {
     console.error("Error in askGemini:", error);
+    if (isLlmUnavailable(error)) return AI_UNAVAILABLE_MESSAGE[language];
     if (error instanceof Error) {
         return language === 'en'
           ? `Sorry, an error occurred while processing your request: ${error.message}`
@@ -245,8 +200,6 @@ export const askTerritorio = async (
   context: string,
   language: Language = 'es'
 ): Promise<string> => {
-  if (!API_KEY) throw new Error('API_KEY is not configured.');
-
   const systemInstruction = (language === 'en'
     ? `You are DecarboNito, policy advisor to the person governing a single region for thirty years, month by month, in DecarboNation Territorio.
 
@@ -271,17 +224,20 @@ Cómo trabajás:
 
   const playerLabel = language === 'en' ? 'Player question' : 'Pregunta del jugador';
   try {
-    const response: GenerateContentResponse = await ai.models.generateContent({
-      model: GEMINI_MODEL_TEXT,
-      contents: `${context}
+    const response = await callLlm({
+      messages: [
+        { role: 'system', content: systemInstruction },
+        { role: 'user', content: `${context}
 
 **${playerLabel}:**
-${userInput}`,
-      config: { systemInstruction, ...samplingFor(GEMINI_MODEL_TEXT, { temperature: 0.6, topP: 0.9, topK: 40 }) },
+${userInput}` },
+      ],
+      temperature: 0.6,
     });
     return stripMarkdown(response.text);
   } catch (error) {
     console.error('Error in askTerritorio:', error);
+    if (isLlmUnavailable(error)) return AI_UNAVAILABLE_MESSAGE[language];
     const detail = error instanceof Error ? `: ${error.message}` : '.';
     return language === 'en'
       ? `Sorry, I could not answer that right now${detail}`
@@ -291,11 +247,6 @@ ${userInput}`,
 
 
 export const generateNewsHeadlines = async (gameState: GameState, language: Language = 'es'): Promise<string[]> => {
-    if (!API_KEY) {
-        console.warn("Cannot generate news without API_KEY.");
-        return [];
-    }
-
     const gameStateContext = createGameStateContext(gameState, 'NEWS_HEADLINES', language);
     const prompt = language === 'en'
       ? `Based on the following DecarboNation game state, generate 3 brief news headlines (max 15 words each) reflecting the current state of the nation. Headlines should be plausible and can be positive, negative, or neutral. Do not explain the headlines.
@@ -310,29 +261,18 @@ export const generateNewsHeadlines = async (gameState: GameState, language: Lang
     Ejemplos de formato: "Crisis energética golpea la industria mientras las reservas bajan", "Avances en agroecología impulsan la seguridad alimentaria", "Debate político se intensifica por nuevas regulaciones ambientales".`;
     
     try {
-        const response = await ai.models.generateContent({
-            model: GEMINI_MODEL_TEXT,
-            contents: prompt,
-            config: {
-                responseMimeType: "application/json",
-                responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                        headlines: {
-                            type: Type.ARRAY,
-                            items: {
-                                type: Type.STRING,
-                                description: "Un titular de noticia conciso."
-                            }
-                        }
-                    },
-                },
-                ...samplingFor(GEMINI_MODEL_TEXT, { temperature: 0.8 }),
-            }
+        // The JSON shape used to be enforced by Gemini's responseSchema; with OpenAI-compatible
+        // providers it is requested via response_format json_object plus this one-line description.
+        const jsonShape = language === 'en'
+          ? '\n\nReply only with a JSON object of the form {"headlines": ["...", "...", "..."]}.'
+          : '\n\nRespondé solo con un objeto JSON con la forma {"headlines": ["...", "...", "..."]}.';
+        const response = await callLlm({
+            messages: [{ role: 'user', content: prompt + jsonShape }],
+            json: true,
+            temperature: 0.8,
         });
 
-        const jsonString = response.text.trim();
-        const parsed = JSON.parse(jsonString);
+        const parsed = parseJsonObject(response.text);
         
         if (parsed && Array.isArray(parsed.headlines)) {
             return parsed.headlines.slice(0, 3).map(stripMarkdown);
@@ -484,10 +424,6 @@ export const generateClosingSynthesis = async (
   historicalData: HistoricalDataPoint[],
   language: Language = 'es'
 ): Promise<ClosingSynthesis> => {
-  if (!API_KEY) {
-    throw new Error('API_KEY is not configured.');
-  }
-
   const context = createClosingSynthesisContext(gameState, historicalData, language);
 
   const systemInstruction = language === 'en'
@@ -519,42 +455,20 @@ Generá una síntesis de cierre con estas 4 secciones, en español, en tono prof
 No uses la palabra "juego". Referite a la experiencia como "exploración de escenarios" o "sesión de simulación".`;
 
   try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL_TEXT,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            decisionsTaken: {
-              type: Type.STRING,
-              description: "Resumen de las políticas activadas y la distribución del esfuerzo.",
-            },
-            tradeOffs: {
-              type: Type.STRING,
-              description: "Trade-offs identificados entre indicadores.",
-            },
-            crossSectoralEffects: {
-              type: Type.STRING,
-              description: "Relaciones causales intersectoriales observadas durante la sesión.",
-            },
-            reflectionQuestions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.STRING,
-                description: "Una pregunta de reflexión estratégica abierta, no evaluativa.",
-              },
-            },
-          },
-          required: ["decisionsTaken", "tradeOffs", "crossSectoralEffects", "reflectionQuestions"],
-        },
-        ...samplingFor(GEMINI_MODEL_TEXT, { temperature: 0.7 }),
-      }
+    // Shape formerly enforced by Gemini's responseSchema; now requested via json_object mode.
+    const jsonShape = language === 'en'
+      ? '\n\nReply only with a JSON object with exactly these keys: {"decisionsTaken": string, "tradeOffs": string, "crossSectoralEffects": string, "reflectionQuestions": string[]}.'
+      : '\n\nRespondé solo con un objeto JSON con exactamente estas claves: {"decisionsTaken": string, "tradeOffs": string, "crossSectoralEffects": string, "reflectionQuestions": string[]}.';
+    const response = await callLlm({
+      messages: [
+        { role: 'system', content: systemInstruction },
+        { role: 'user', content: prompt + jsonShape },
+      ],
+      json: true,
+      temperature: 0.7,
     });
 
-    const parsed = JSON.parse(response.text.trim());
+    const parsed = parseJsonObject(response.text);
 
     const decisionsTaken = typeof parsed?.decisionsTaken === 'string' ? stripMarkdown(parsed.decisionsTaken) : '';
     const tradeOffs = typeof parsed?.tradeOffs === 'string' ? stripMarkdown(parsed.tradeOffs) : '';
@@ -567,7 +481,7 @@ No uses la palabra "juego". Referite a la experiencia como "exploración de esce
       : [];
 
     if (!decisionsTaken || !tradeOffs || !crossSectoralEffects || reflectionQuestions.length === 0) {
-      throw new Error('Incomplete closing synthesis response from Gemini.');
+      throw new Error('Incomplete closing synthesis response from the AI proxy.');
     }
 
     return { decisionsTaken, tradeOffs, crossSectoralEffects, reflectionQuestions };

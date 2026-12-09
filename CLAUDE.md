@@ -36,7 +36,7 @@ El build es multipagina (`rollupOptions.input` en `vite.config.ts`); Vercel mape
 - `docentes*.html` → paquete docente, paginas estaticas con variantes Territorio / 3 niveles (`data-version`, `src/docentes.ts`). Rutas `/docentes/...`.
 - `docentes-espacio.html` → espacio docente asincronico (`src/docentesEspacio.ts`, QR con `qrcode`). Ruta `/docentes/espacio`.
 - `territorio.html` → `src/territorio/main.tsx`. Ruta `/territorio`. `territorio-encuesta.html` → cuestionario anonimo (`src/territorio/survey/`). Ruta `/territorio/encuesta`.
-- `api/gemini.ts` → funcion serverless de Vercel (proxy de Gemini).
+- `api/llm.ts` → funcion Edge de Vercel: proxy de IA del lado del servidor (cascada gratuita Groq → Cerebras → Mistral → OpenRouter). Es el unico lugar que lee claves de IA.
 
 No existe `App.tsx` en la raiz: desde la consolidacion (commit `5f415c7`) todo el codigo vive en `src/`. Alias `@/` → `src/`.
 
@@ -46,7 +46,7 @@ Se definen en `.env.local` (no commitear) y se inyectan con el bloque `define` d
 
 | Variable | Uso |
 |----------|-----|
-| `GEMINI_API_KEY` | Gemini (DecarboNito). Tambien expuesta como `process.env.API_KEY` |
+| `GROQ_API_KEY` / `CEREBRAS_API_KEY` / `MISTRAL_API_KEY` / `OPENROUTER_API_KEY` | Claves de IA **solo de servidor** (las lee `api/llm.ts`, nunca van en `define` ni en `VITE_*`). Alcanza con una; sin ninguna la IA muestra "IA temporalmente no disponible" |
 | `GEMINI_MODEL` / `GEMINI_MODEL_FALLBACK` / `GEMINI_MODEL_TTS` | Modelos de Gemini (texto, fallback del proxy, TTS). Defaults en `src/services/geminiConfig.ts`. Rollback: `GEMINI_MODEL=gemini-2.5-flash` en Vercel y redeploy; `samplingFor` restaura los parametros viejos |
 | `SUPABASE_URL` / `SUPABASE_ANON_KEY` | Auth + DB. Sin ellas `supabase === null` y el juego corre en modo demo |
 

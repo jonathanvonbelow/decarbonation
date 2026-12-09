@@ -59,7 +59,7 @@ describe('uiActionRegistry', () => {
 
   it('observer mode exposes zero mutate/advance tools', () => {
     const tools = buildTools(ctxFor(), 'observer');
-    const names = tools[0].functionDeclarations!.map((d) => d.name);
+    const names = tools.map((t) => t.function.name);
     expect(names).not.toContain('activate_policy');
     expect(names).not.toContain('deactivate_policy');
     expect(names).not.toContain('simulate_year');
@@ -70,18 +70,18 @@ describe('uiActionRegistry', () => {
 
   it('assist mode exposes mutate/advance tools too', () => {
     const tools = buildTools(ctxFor(), 'assist');
-    const names = tools[0].functionDeclarations!.map((d) => d.name);
+    const names = tools.map((t) => t.function.name);
     expect(names).toContain('activate_policy');
     expect(names).toContain('simulate_year');
   });
 
   it('level-gated actions (L2 instruments, L3 pacts/tax/loan) are hidden below their minLevel', () => {
-    const level1Tools = buildTools(ctxFor(freshState(1)), 'assist')[0].functionDeclarations!.map((d) => d.name);
+    const level1Tools = buildTools(ctxFor(freshState(1)), 'assist').map((t) => t.function.name);
     expect(level1Tools).not.toContain('set_instrument_effort');
     expect(level1Tools).not.toContain('toggle_pact');
     expect(level1Tools).not.toContain('request_loan');
 
-    const level3Tools = buildTools(ctxFor(freshState(3)), 'assist')[0].functionDeclarations!.map((d) => d.name);
+    const level3Tools = buildTools(ctxFor(freshState(3)), 'assist').map((t) => t.function.name);
     expect(level3Tools).toContain('set_instrument_effort');
     expect(level3Tools).toContain('toggle_pact');
     expect(level3Tools).toContain('request_loan');

@@ -3477,3 +3477,26 @@ sesión con `anio_inicio = 2024` y `model_version = '2.0'`. Hay dos filas de pru
 primera quedó con `model_version = '1.0'` porque la pestaña usó un build 1.0 en caché del navegador.
 
 **Deudas.** El modo 3 niveles usa `Math.random` en producción (las partidas no son reproducibles por semilla).
+
+## 2026-12-09 — Proxy LLM de servidor: fin de la clave de Gemini en el bundle
+
+**Problema.** `vite.config.ts` inyectaba `GEMINI_API_KEY` en el bundle público (`process.env.API_KEY` /
+`process.env.GEMINI_API_KEY` vía `define`); la clave se podía leer en los chunks de `/play` y `/territorio`. Era la deuda
+anotada en la fase 8 (`api/gemini.ts` construido pero sin conectar). Las claves de Gemini se borraron y los proyectos de
+Google Cloud se cerraron, así que toda la IA quedó caída.
+
+**Arreglo.** `api/gemini.ts` se generalizó y renombró a `api/llm.ts` (Edge): recibe mensajes estilo OpenAI y corre en el
+servidor la cascada gratuita Groq → Cerebras → Mistral → OpenRouter (`:free`), salteando proveedores sin clave y
+respondiendo 503 "IA temporalmente no disponible" si no hay ninguno. Protección básica: orígenes permitidos, límite por IP
+en memoria (por instancia), tamaño máximo de entrada, `max_tokens` acotado; el cliente no elige modelo ni proveedor.
+`src/services/llmClient.ts` es el único punto del front que llama a la IA. `geminiService.ts` (consulta, Territorio,
+titulares, síntesis de cierre) y `decarbonitoAgent.ts` (bucle de herramientas, ahora con tool calling estilo OpenAI e
+historial `LlmMessage[]`) usan ese cliente; los prompts no cambiaron. Los dos pedidos JSON (titulares y síntesis) que antes
+forzaba `responseSchema` ahora piden `json_object` y describen la forma en una línea al final del prompt.
+
+**Queda caído.** La voz de DecarboNito (TTS de Gemini): `TTS_AVAILABLE = false` oculta el botón; `synthesizeSpeech` mantiene
+la firma. Opciones: Web Speech API del navegador (gratis, sin clave, voz del sistema) o un TTS con plan gratuito detrás del proxy.
+
+**Verificación.** `tests/api/llm.spec.ts` (503 sin claves, orígenes, cascada con fallback, tool calls, límites, rate limit),
+`tests/agent/*` adaptados, `npm test`, `npx tsc --noEmit`, `npm run build` y grep de `dist/` sin "AIza" ni claves.
+

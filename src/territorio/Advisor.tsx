@@ -31,7 +31,8 @@ import { fill, useCopy } from './copy';
 import { SITUATION_BY_ID } from './situations';
 import type { Session } from './session';
 
-const apiKeyAvailable = !!process.env.API_KEY;
+// AI goes through /api/llm (no key in the browser); unavailability is reported per answer.
+const apiKeyAvailable = true;
 
 export function Advisor({ session, active }: { session: Session; active: boolean }) {
   const dn = useDecarboNito();
