@@ -12,8 +12,8 @@ export default defineConfig(({ mode }) => {
       },
       plugins: [react(), tailwindcss()],
       define: {
-        'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
-        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
+        // Never inject API keys here: `define` values end up in the public bundle. AI keys are read
+        // server-side only, by api/llm.ts. Supabase anon key/URL are public by design (RLS).
         'process.env.SUPABASE_URL': JSON.stringify(env.SUPABASE_URL),
         'process.env.SUPABASE_ANON_KEY': JSON.stringify(env.SUPABASE_ANON_KEY),
         // Model ids as configuration, never literals: defaults live in src/services/geminiConfig.ts.

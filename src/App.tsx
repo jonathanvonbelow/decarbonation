@@ -51,7 +51,7 @@ import { DecarboNitoProvider, dnApiRef, dnModeRef } from './components/decarboni
 import DecarboNitoLayer from './components/decarbonito/DecarboNitoLayer';
 import { agentTurn } from './services/decarbonitoAgent';
 import type { GameHandlers, ActionContext } from './game/uiActionRegistry';
-import type { Content } from '@google/genai';
+import type { LlmMessage } from './services/llmClient';
 import TutorialRunner, { tutorialApiRef } from './components/tutorial/TutorialRunner';
 import LevelAmbience from './components/ui/LevelAmbience';
 import DebriefingModal from './components/tutorial/DebriefingModal';
@@ -223,7 +223,9 @@ export const App = () => {
   const controlParamsRef = useRef<ControlParams>(CONTROL_PARAMS);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isBotLoading, setIsBotLoading] = useState(false);
-  const [apiKeyAvailable, setApiKeyAvailable] = useState(!!process.env.API_KEY);
+  // No client-side key anymore: AI goes through /api/llm, which answers "IA temporalmente no
+  // disponible" when no provider is configured, so the chat is always enabled.
+  const [apiKeyAvailable, setApiKeyAvailable] = useState(true);
   const [hasSentFinalDecarbonitoMessage, setHasSentFinalDecarbonitoMessage] = useState(false);
   const [currentSuggestedQuestions, setCurrentSuggestedQuestions] = useState<string[]>([]);
   const [levelEndInfo, setLevelEndInfo] = useState<{level: number; status: 'won' | 'lost'; reason: string} | null>(null);
@@ -237,10 +239,10 @@ export const App = () => {
   // declared (see `[gameHandlersRef sync]` below) — always populated before a player can actually
   // type into the chat, since that requires the component to have already rendered once.
   const gameHandlersRef = useRef<GameHandlers | null>(null);
-  // Multi-turn conversational memory for the agent's tool-use loop (Content[], Gemini's own
-  // history format) — separate from `chatMessages` (the display-only bubble history) because the
-  // model needs the raw functionCall/functionResponse parts, not the human-readable bubble text.
-  const agentHistoryRef = useRef<Content[]>([]);
+  // Multi-turn conversational memory for the agent's tool-use loop (OpenAI-style messages sent to
+  // /api/llm) — separate from `chatMessages` (the display-only bubble history) because the
+  // model needs the raw tool_calls/tool results, not the human-readable bubble text.
+  const agentHistoryRef = useRef<LlmMessage[]>([]);
   
   const [showClosingSynthesisModal, setShowClosingSynthesisModal] = useState<boolean>(false);
   const [showLevelIntroModalForLevel, setShowLevelIntroModalForLevel] = useState<number | null>(null);
